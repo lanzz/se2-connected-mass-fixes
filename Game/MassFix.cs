@@ -14,7 +14,6 @@ using Keen.VRage.Core.Game.GameSystems.Gravity;
 using Keen.VRage.Core.Game.Components;
 using Keen.VRage.Core.Game.Systems;
 using Keen.VRage.DCS.Accessors;
-using Keen.VRage.DCS.Components;
 using Keen.VRage.DCS.CoreData;
 using Keen.VRage.DCS.Scenes;
 using Keen.VRage.Library.Mathematics;
@@ -31,9 +30,9 @@ namespace SE2ConnectedMassFix.Game;
 /// the ship sags (nobody cancels the subgrids' weight) and pistons stretch and rebound (the joint
 /// alone has to accelerate what's on the end). This makes the calculation use the whole ship:
 ///
-///  1. Thrust: spare thrust also brakes and holds up the grids without thrusters.
-///  2. Gravity: that lift is taken off the carried grids' gravity, like the game does for the main grid.
-///  3. Gyros: torque is planned for the whole ship's inertia.
+///  1. Thrust: worked out once for the whole ship instead of per grid, flown or not (see ThrustPlan).
+///  2. Gravity: what the thrusters hold up is taken off every grid's gravity, like the game does for one grid.
+///  3. Gyros: torque is planned for the whole ship's inertia, and a pilot uses the gyros of all grids.
 ///  4. Every push from thrusters or gyros moves all grids together instead of only the pushing one.
 ///
 /// Forces never exceed what the thrusters and gyros can give, and total momentum is unchanged by (4).
@@ -48,6 +47,7 @@ internal static class MassFix
         in Vector3 gravityLocal, MovementDefinition movement, bool superDampeners, IVelocityLimitProvider limitProvider);
     private delegate Vector3 InertiaDampeningFn(in RigidBodyMassProperties massData, Vector3 linearVelocityLocal,
         float dampenerMinSpeedFactor, float dampenerMaxSpeedFactor, float dampenerMinSpeed);
+    private delegate Vector3 BoundsWeightsFn(in BoundingBoxData boundsData, float gamma);
     private delegate ref VelocityPair PairRef(Scene scene, DEntity entity);
     private delegate ref Vector3 VectorRef(Scene scene, DEntity entity);
 
@@ -56,15 +56,16 @@ internal static class MassFix
 
     private static MaxThrustsFn _maxThrusts = null!;
     private static InertiaDampeningFn _inertiaDampening = null!;
+    private static BoundsWeightsFn _boundsWeights = null!;
     private static PairRef _accumulated = null!, _lastStep = null!;
     private static VectorRef _gyroImpulse = null!;
     private static Func<object, Scene> _boxedScene = null!;
     private static FieldInfo? _contextComponent, _stockEnabled;
 
     private static volatile Scene? _scene;       // the server scene, while the fix applies to it
+    private static Session? _attached;
     private static volatile bool _stockChecked, _stockSharesImpulses;
     private static IVelocityLimitProvider _limits = null!;
-    private static long _tick;
 
     public static void Declare(Feature f)
     {
@@ -74,6 +75,7 @@ internal static class MassFix
 
         var maxThrusts = f.NeedMethod(typeof(ThrustComponent), "ComputeMaxThrusts") as MethodInfo;
         var dampening = f.NeedMethod(typeof(ThrustComponent), "ComputeInertiaDampening") as MethodInfo;
+        var weights = f.NeedMethod(gyros, "ComputeGridBoundsWeights") as MethodInfo;
         var accumulated = f.NeedType("Keen.VRage.Physics.Components.AccumulatedVelocityData");
         var lastStep = f.NeedType("Keen.VRage.Physics.Components.LastStepVelocityData");
         var gyroData = f.NeedType(gyros.FullName + "+ActiveGridGyroscopeData");
@@ -85,6 +87,7 @@ internal static class MassFix
         {
             _maxThrusts = maxThrusts!.CreateDelegate<MaxThrustsFn>();
             _inertiaDampening = dampening!.CreateDelegate<InertiaDampeningFn>();
+            _boundsWeights = weights!.CreateDelegate<BoundsWeightsFn>();
             return true;
         });
         // These are read through a struct of our own with the same layout, so check the layout.
@@ -102,6 +105,8 @@ internal static class MassFix
             return true;
         });
 
+        ThrustPlan.Declare(f);
+
         f.Prefix(typeof(Scene), "Tick", typeof(MassFix), nameof(TickPrefix));
         f.Prefix(typeof(ThrustComponent), "ComputeThrust", typeof(MassFix), nameof(ThrustPrefix));
         f.Postfix(typeof(ThrustComponent), "ComputeThrust", typeof(MassFix), nameof(ThrustPostfix));
@@ -110,6 +115,7 @@ internal static class MassFix
         // DLL, and then the patch above would never run. Patching the caller too makes the runtime
         // compile it again, now with a real call. Must stay after the line above.
         f.Postfix(gravity, "UpdateCustomGravity_InvocationStub", typeof(MassFix), nameof(Recompile));
+        f.Prefix(gyros, "ComputeTorqueAngular", typeof(MassFix), nameof(GyroAngularPrefix));
         f.Postfix(gyros, "ComputeTorqueAngular", typeof(MassFix), nameof(GyroAngularPostfix));
         f.Prefix(gyros, "ComputeTorqueTarget", typeof(MassFix), nameof(GyroTargetPrefix), pick: IsGyroJob);
         f.Postfix(gyros, "ComputeTorqueTarget", typeof(MassFix), nameof(GyroTargetPostfix), pick: IsGyroJob);
@@ -142,35 +148,28 @@ internal static class MassFix
             _attached = server;
         }
 
-        _tick++;
         Assemblies.Update(server);
         _scene = __instance;
         Assemblies.ShareGyros(__instance);
+        FlownShips.ShareDampenerSwitch(__instance);
+        ThrustPlan.Update(__instance);
 
-        // The game only recomputes a grid's gravity when the planet's pull changes. Ask for it every
-        // tick on carried grids, so the lift follows the thrusters (and is gone when they stop).
-        foreach (var ship in Assemblies.Ships)
-            foreach (var m in ship.Members)
-                if (m.Carried)
-                    Assemblies.RefreshGravity(__instance, m.Entity);
+        // The game only recomputes a grid's gravity when the planet's pull changes, or its own thrust code
+        // asks. Ask for it every tick, so the relief follows the thrusters (and is gone when they stop).
+        Assemblies.RefreshGravity(__instance);
     }
-
-    private static Session? _attached;
 
     public static void DeclareRestore(Feature f)
         => f.Prefix(typeof(Scene), "Tick", typeof(MassFix), nameof(RestorePrefix));
 
     /// <summary>If an error switches the fix off mid-flight, its own hooks are gone. This separate
-    /// feature then gives the carried grids their normal gravity back, on the server's thread.</summary>
+    /// feature then gives the grids their normal gravity back, on the server's thread.</summary>
     private static void RestorePrefix(Scene __instance)
     {
         if (Hooks.Fix.On || !ReferenceEquals(_scene, __instance))
             return;
         _scene = null;
-        foreach (var ship in Assemblies.Ships)
-            foreach (var m in ship.Members)
-                if (m.Carried)
-                    Assemblies.RefreshGravity(__instance, m.Entity);
+        Assemblies.RefreshGravity(__instance);
         Log.Write("The fix is off after an error - normal gravity restored on attached grids.");
     }
 
@@ -187,94 +186,67 @@ internal static class MassFix
     // ------------------------------------------------------------------ 1. thrust
 
     /// <summary>
-    /// Also keeps a docked ship from braking while someone flies the ship it's docked to. Only what this
-    /// calculation is given changes; the ship's dampener setting, which the HUD shows, stays as it is.
-    /// With the pilot's dampeners on, it "matches the speed" of itself: nothing to brake, but it still
-    /// holds up its own weight. With them off, it doesn't dampen at all.
+    /// ThrustPlan has already worked out this tick's thrust, so the game's calculation gets no input, dampeners,
+    /// gravity or speed limit. The planned force goes in as if it were a thruster override, on top of a real one, and
+    /// the game applies it. (Writing it afterwards wouldn't work: when the game finds nothing to do, it removes the
+    /// thrust data at the end of the job.) The input is an "in" argument that
+    /// points at the grid's own data, so it's taken out for this calculation only and the postfix puts it back.
+    /// Nothing a player can see or save changes, such as the dampener setting on the HUD.
     /// </summary>
-    private static void ThrustPrefix(DEntity entity, EntityData<ActiveThrustData> activeThrustData, Optional<CustomGravity> gravityData,
-        ref Optional<DampeningData> dampeningData, ref Optional<RelativeDampeningData> relativeData, out Vector3 __state)
+    private static void ThrustPrefix(DEntity entity, EntityData<ActiveThrustData> activeThrustData, ref Optional<CustomGravity> gravityData,
+        ref ControlData controlData, ref Optional<DampeningData> dampeningData, ref Optional<RelativeDampeningData> relativeData,
+        ref Optional<SoftSpeedLimitData> speedLimit, ref Optional<OverriddenThrustData> overrideThrustData, out (Vector3 Input, bool Planned) __state)
     {
-        __state = gravityData.HasValue ? gravityData.Value.Value : Vector3.Zero;
-        if (!dampeningData.HasValue || !Applies(activeThrustData, entity, out var member) || !member.QuietThrust)
+        __state = (controlData.Movement, false);
+        if (!Applies(activeThrustData, entity, out var member) || !member.Planned)
             return;
-        if (member.Ship.PilotDampens)
-            relativeData = new Optional<RelativeDampeningData>(in member.Self);
-        else
-            dampeningData = default;
-    }
-
-    private static void ThrustPostfix(DEntity entity, in MaxThrustData thrustData, in WorldTransform worldTransform,
-        in RigidBodyData rigidBodyData, in ControlData controlData, in RigidBodyMassProperties massData,
-        Optional<OverriddenThrustData> overrideThrustData, Optional<DampeningData> dampeningData,
-        Optional<RelativeDampeningData> relativeData, EntityData<ActiveThrustData> activeThrustData,
-        Writable<VoluntaryThrustData> voluntaryThrustData, EntityData<RigidBodyData> targetBodies,
-        Optional<CustomGravity> gravityData, in MovementData movementData, Vector3 __state)
-    {
-        if (!Applies(activeThrustData, entity, out var member) || (member.ExtraMass <= 0f && member.DampMass <= 0f))
-            return;
-
-        MovementDefinition movement = movementData.Definition.Value;
-        Vector3 velocity = rigidBodyData.LinearVelocity;
-        if (dampeningData.HasValue && relativeData.HasValue && targetBodies.TryReadFrom(relativeData.Value.Target, out var target))
-            velocity -= target.LinearVelocity;
-        velocity = WorldTransform.TransformDirectionInv(velocity, worldTransform);
-        Vector3 gravity = WorldTransform.TransformDirectionInv(__state, worldTransform);
-
-        // What the game just did for this grid alone.
-        Thrust6Directions available = _maxThrusts(in thrustData, velocity, in gravity, movement, movementData.SuperDampeners, _limits);
-        Vector3 liftAcceleration = gravityData.HasValue ? gravityData.Value.Value - __state : Vector3.Zero;
-        Vector3 ownLift = WorldTransform.TransformDirectionInv(liftAcceleration, worldTransform) * massData.Mass;
-        Vector3 ownForce = activeThrustData.TryReadFrom(entity, out var applied) ? applied.ComputedThrustPerFrame / Dt : Vector3.Zero;
-
-        // Braking wanted for the carried mass; like the game, not on axes the pilot or an override pushes.
-        float ratio = member.ExtraMass / massData.Mass;
-        Vector3 damp = Vector3.Zero;
-        if (dampeningData.HasValue)
+        gravityData = default;
+        dampeningData = default;
+        relativeData = default;
+        speedLimit = default;
+        if (member.PlanForce != Vector3.Zero)
         {
-            damp = _inertiaDampening(in massData, velocity, movement.ThrusterDampenerMinSpeedFactor,
-                movement.ThrusterDampenerMaxSpeedFactor, movement.ThrusterDampenerCurveMinSpeed) * (member.DampMass / massData.Mass);
-            Vector3 input = controlData.Movement;
-            Vector3 forced = overrideThrustData.HasValue ? overrideThrustData.Value.DirectionalThrust : Vector3.Zero;
-            if (Busy(input.X, forced.X)) damp.X = 0f;
-            if (Busy(input.Y, forced.Y)) damp.Y = 0f;
-            if (Busy(input.Z, forced.Z)) damp.Z = 0f;
+            // Optional is a reference, so it needs a copy that outlives this method. The grid's own data stays as it is.
+            member.Forced = overrideThrustData.GetValueOrDefault();
+            member.Forced.DirectionalThrust += member.PlanForce;
+            overrideThrustData = new Optional<OverriddenThrustData>(in member.Forced);
         }
-
-        var share = ShareMath.Share(ownLift, ownForce, damp, available.Positive, available.Negative, ratio);
-        Vector3 force = share.OwnForce + share.Damp;
-        if (!force.IsValid() || !share.Lift.IsValid())
-            return;
-
-        if (force != ownForce)
-            activeThrustData[entity].ComputedThrustPerFrame = force * Dt;
-        member.LiftWorld = WorldTransform.TransformDirection(share.Lift, worldTransform);
-        member.LiftTick = _tick;
-
-        // Flames and fuel follow this value (a fraction of max thrust), so carrying is not free.
-        Vector3 added = force - ownForce + share.Lift;
-        Vector3 max = thrustData.Regular.SignSelectAbs(in added);
-        Vector3 fraction = new(Fraction(added.X, max.X), Fraction(added.Y, max.Y), Fraction(added.Z, max.Z));
-        if (fraction != Vector3.Zero)
-            voluntaryThrustData.WritableValue.VoluntaryThrust += fraction;
-
-        static bool Busy(float input, float forced) => MathF.Abs(input) > 0.001f || MathF.Abs(forced) > 0.001f;
-        static float Fraction(float value, float max) => max > 0f ? value / max : 0f;
+        controlData.Movement = Vector3.Zero;
+        __state.Planned = true;
     }
 
-    // ------------------------------------------------------------------ 2. gravity of carried grids
+    private static void ThrustPostfix(DEntity entity, ref ControlData controlData, EntityData<ActiveThrustData> activeThrustData,
+        Writable<VoluntaryThrustData> voluntaryThrustData, (Vector3 Input, bool Planned) __state)
+    {
+        if (!__state.Planned)
+            return;
+        controlData.Movement = __state.Input;      // first of all, before anything can return or fail
+        if (!Applies(activeThrustData, entity, out var member))
+            return;
+        // Flames and fuel follow this, so carrying isn't free.
+        if (voluntaryThrustData.Value.VoluntaryThrust != member.PlanFlames)
+            voluntaryThrustData.WritableValue.VoluntaryThrust = member.PlanFlames;
+    }
 
+    /// <summary>What a grid's thrusters can give right now, by the game's rules. In the grid's own directions.</summary>
+    public static Thrust6Directions Available(in MaxThrustData thrust, Vector3 velocity, in Vector3 gravity, in MovementData movement) =>
+        _maxThrusts(in thrust, velocity, in gravity, movement.Definition.Value, movement.SuperDampeners, _limits);
+
+    public static Vector3 Braking(in RigidBodyMassProperties mass, Vector3 velocity, MovementDefinition movement) =>
+        _inertiaDampening(in mass, velocity, movement.ThrusterDampenerMinSpeedFactor, movement.ThrusterDampenerMaxSpeedFactor,
+            movement.ThrusterDampenerCurveMinSpeed);
+
+    // ------------------------------------------------------------------ 2. gravity
+
+    /// <summary>Runs after ThrustPlan and before the thrust job.</summary>
     private static void GravityPostfix(DEntity affectedEntity, Optional<GravityEffectData> gravityEffect,
         ref CustomGravity customGravity, EntityData<CustomGravity> customGravities)
     {
         // With no gravity the game has just removed the data that customGravity points to.
         if (!gravityEffect.HasValue || gravityEffect.Value.GravitySum == Vector3.Zero)
             return;
-        if (!Applies(customGravities, affectedEntity, out var member) || !member.Carried)
-            return;
-        Vector3 lift = member.Ship.CarriedLift(_tick);
-        if (lift.IsValid())
-            customGravity.Value += lift;
+        if (Applies(customGravities, affectedEntity, out var member) && member.Relief != Vector3.Zero)
+            customGravity.Value += member.Relief;
     }
 
     private static void Recompile() { }
@@ -284,11 +256,32 @@ internal static class MassFix
     // The gyro jobs' own data type is private, so the job's accessor arrives boxed ("object gridGyros")
     // and is only used to learn which world the job runs for.
 
+    /// <summary>Lets the flown grid use its subgrids' gyros too. Like the input in ThrustPrefix, the
+    /// number is only put in the grid's own data for the calculation; the postfix puts the real one back.</summary>
+    private static void AddSubgridTorque(Member member, ref MaxTorqueData maxTorqueData, out float real)
+    {
+        real = -1f;
+        if (member.SubgridTorque <= 0f)
+            return;
+        real = maxTorqueData.MaxTorque;
+        maxTorqueData.MaxTorque = real + member.SubgridTorque;
+    }
+
+    private static void GyroAngularPrefix(DEntity grid, ref MaxTorqueData maxTorqueData, object gridGyros, out float __state)
+    {
+        __state = -1f;
+        if (Applies(gridGyros, grid, out _, out var member))
+            AddSubgridTorque(member, ref maxTorqueData, out __state);
+    }
+
     /// <summary>Rotation by speed (keys, or stopping). The game's result turns this grid alone at the
     /// wanted rate; raise it to turn the whole ship at that rate, as far as the gyros' torque goes.</summary>
     private static void GyroAngularPostfix(DEntity grid, WorldTransform transform, AngularControlData angularData,
-        in RigidBodyData rigidBodyData, in MaxTorqueData maxTorqueData, in MovementData movementData, object gridGyros)
+        in RigidBodyData rigidBodyData, ref MaxTorqueData maxTorqueData, in MovementData movementData, object gridGyros, float __state)
     {
+        float maxTorque = maxTorqueData.MaxTorque;
+        if (__state >= 0f)
+            maxTorqueData.MaxTorque = __state;
         if (!Applies(gridGyros, grid, out var scene, out var member))
             return;
         ref Vector3 impulse = ref _gyroImpulse(scene, grid);
@@ -301,7 +294,7 @@ internal static class MassFix
         Vector3 limit = new Vector3(
             ShareMath.IsReturningToZero(current.X, target.X) ? braking : 1f,
             ShareMath.IsReturningToZero(current.Y, target.Y) ? braking : 1f,
-            ShareMath.IsReturningToZero(current.Z, target.Z) ? braking : 1f) * (maxTorqueData.MaxTorque * Dt);
+            ShareMath.IsReturningToZero(current.Z, target.Z) ? braking : 1f) * (maxTorque * Dt);
         Vector3 whole = ShareMath.LimitEvenly(impulse / member.InertiaRatio * member.GyroShare, limit);
         if (whole.IsValid())
             impulse = whole;
@@ -311,19 +304,29 @@ internal static class MassFix
     /// this grid alone can turn. Lowering the planned torque by own/whole inertia gives it the real
     /// acceleration of the ship; the postfix then turns the planned motion back into real torque, which
     /// never ends up above the original limit.</summary>
-    private static void GyroTargetPrefix(DEntity grid, ref TargetControlData targetData, object gridGyros, out Vector3 __state)
+    private static void GyroTargetPrefix(DEntity grid, ref TargetControlData targetData, ref MaxTorqueData maxTorqueData,
+        in RigidBodyMassProperties massData, in MovementData movementData, object gridGyros, out (Vector3 Before, float RealTorque) __state)
     {
-        __state = Vector3.Zero;
+        __state = (Vector3.Zero, -1f);
         if (!Applies(gridGyros, grid, out var scene, out var member))
             return;
+        if (member.SubgridTorque > 0f)
+        {
+            var rotation = movementData.Definition.Value.TargetGyroRotation;
+            targetData.PerAxisDampeningMultiplier *= ShareMath.MassLimitGain(member.AllTorque * rotation.TorqueDampenerPowerMultiplier,
+                massData.Mass, member.SubgridMass, rotation.MaximumTorqueLimiterCoefficient);
+        }
         targetData.PerAxisDampeningMultiplier *= member.InertiaRatio * MathF.Max(member.GyroShare, 0.01f);
         ref Vector3 before = ref _gyroImpulse(scene, grid);
         if (!Unsafe.IsNullRef(ref before))
-            __state = before;
+            __state.Before = before;
+        AddSubgridTorque(member, ref maxTorqueData, out __state.RealTorque);   // last, so nothing can fail after it
     }
 
-    private static void GyroTargetPostfix(DEntity grid, object gridGyros, Vector3 __state)
+    private static void GyroTargetPostfix(DEntity grid, ref MaxTorqueData maxTorqueData, object gridGyros, (Vector3 Before, float RealTorque) __state)
     {
+        if (__state.RealTorque >= 0f)
+            maxTorqueData.MaxTorque = __state.RealTorque;
         if (!Applies(gridGyros, grid, out var scene, out var member))
             return;
         ref Vector3 impulse = ref _gyroImpulse(scene, grid);
@@ -333,7 +336,7 @@ internal static class MassFix
             return;
         }
         // Unchanged = the game bailed out without computing; scaling the old value again would grow it.
-        if (Unsafe.IsNullRef(ref impulse) || impulse == __state)
+        if (Unsafe.IsNullRef(ref impulse) || impulse == __state.Before)
             return;
         Vector3 whole = impulse / member.InertiaRatio;
         if (whole.IsValid())
@@ -380,6 +383,8 @@ internal static class MassFix
 
         WorldTransform transform = transforms.ReadFrom(mainEntity);
         RigidBodyMassProperties own = masses.ReadFrom(mainEntity);
+        if (member.SubgridTorque > 0f)
+            angular += Straighten(scene, mainEntity, rbData, in own, in transform);
         Vector3 shipAngular = PhysicsUtils.RescaleAngularVelocity(in transform, in own, in member.Combined, angular);
         Vector3 shipLinear = linear * (member.Mass / member.Ship.TotalMass);
         if (!shipAngular.IsValid() || !shipLinear.IsValid())
@@ -397,6 +402,24 @@ internal static class MassFix
             Vector3 arm = (Vector3)(WorldTransform.Transform((Vector3D)mass.CenterOfMass, in at) - centre);
             Add(scene, other.Entity, shipLinear + shipAngular.Cross(arm), shipAngular);
         }
+    }
+
+    /// <summary>
+    /// When aiming with the mouse, the game bends the turn a little to suit the shape of the one grid it turns.
+    /// Scaled up from a small cab to a whole ship, that would turn the ship askew. This is what to add to the
+    /// grid's change in rotation to get the turn the gyros' torque really gives.
+    /// </summary>
+    private static Vector3 Straighten(Scene scene, DEntity entity, RigidBodyData body, in RigidBodyMassProperties own, in WorldTransform transform)
+    {
+        var data = new DEntityContext(scene, entity);
+        ref Vector3 impulse = ref _gyroImpulse(scene, entity);
+        if (Unsafe.IsNullRef(ref impulse) || Vector3.IsZero(impulse) || !data.Has<TargetControlData>() || !data.TryGet<BoundingBoxData>(out var bounds))
+            return Vector3.Zero;
+        Vector3 torque = impulse;
+        Vector3 straight = body.ComputeAngularImpulseLocal(in own, in torque);
+        Vector3 bent = Vector3.Lerp(straight, torque * (straight.Length() / torque.Length()), _boundsWeights(in bounds, 1.5f).Min());
+        Vector3 difference = WorldTransform.TransformDirection(straight - bent, transform);
+        return difference.IsValid() ? difference : Vector3.Zero;
     }
 
     private static void Add(Scene scene, DEntity entity, Vector3 linear, Vector3 angular)
@@ -425,7 +448,8 @@ internal static class MassFix
     {
         member = null!;
         scene = _scene!;
-        return scene != null && ReferenceEquals(_boxedScene(jobAccessor), scene) && Assemblies.TryGet(entity, out member);
+        // Gyro torque is planned for turning all grids together, so not if the game does that part its own way.
+        return scene != null && !_stockSharesImpulses && ReferenceEquals(_boxedScene(jobAccessor), scene) && Assemblies.TryGet(entity, out member);
     }
 
     private static bool HasFields(Type? type, params string[] names)

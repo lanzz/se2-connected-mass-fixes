@@ -1,7 +1,6 @@
 using Keen.Game2.Simulation.WorldObjects.CubeBlocks.MechanicalBlocks;
 using Keen.Game2.Simulation.WorldObjects.CubeBlocks.Models;
 using Keen.VRage.Core;
-using Keen.VRage.Core.Game.Components;
 using Keen.VRage.DCS.Definitions;
 using Keen.VRage.DCS.ObjectBuilders;
 using Keen.VRage.Library.Definitions;

@@ -1,20 +1,16 @@
-using Keen.Game2.Simulation.WorldObjects.CubeBlocks;
 using Keen.Game2.Simulation.WorldObjects.CubeGrids;
 using Keen.Game2.Simulation.WorldObjects.Movement;
 using Keen.Game2.Simulation.WorldObjects.Shared.Movement;
 using Keen.VRage.Core;
-using Keen.VRage.Core.Game.Data;
 using Keen.VRage.Core.Game.GameSystems.Gravity;
 using Keen.VRage.Core.Game.Systems;
 using Keen.VRage.DCS.Accessors;
-using Keen.VRage.DCS.Components;
 using Keen.VRage.DCS.CoreData;
 using Keen.VRage.DCS.Scenes;
 using Keen.VRage.Library.Mathematics;
 using Keen.VRage.Physics;
 using Keen.VRage.Physics.Components;
 using Keen.VRage.Physics.Data;
-using SE2Core;
 
 namespace SE2ConnectedMassFix.Game;
 
@@ -25,12 +21,8 @@ internal sealed class Member
     public Assembly Ship = null!;
     /// <summary>Has working thrusters or gyros, so its velocity changes are shared with the whole ship.</summary>
     public bool Pusher;
-    /// <summary>Has no thrust of its own: others hold it up.</summary>
-    public bool Carried;
     public float Mass;
-    /// <summary>Carried mass this grid's thrusters are responsible for (kg).</summary>
-    public float ExtraMass;
-    /// <summary>Thrust against gravity (any direction in zero g), for sharing work between grids.</summary>
+    /// <summary>Thrust against gravity (any direction in zero g). Zero without thrusters.</summary>
     public float LiftCapacity;
     /// <summary>Whole-ship mass properties in this grid's own space.</summary>
     public RigidBodyMassProperties Combined;
@@ -40,45 +32,60 @@ internal sealed class Member
     /// <summary>This grid's part of the ship's rotation correction (all gyro grids add up to 1).</summary>
     public float GyroShare = 1f;
 
-    /// <summary>Mass besides its own that this grid's dampeners brake (kg). Usually ExtraMass; a flown ship
-    /// also brakes the docked ships that were told to stay out of it.</summary>
-    public float DampMass;
-    /// <summary>Docked to a ship someone is flying: its thrusters / gyros don't work against the pilot.</summary>
-    public bool QuietThrust, QuietGyros;
-    /// <summary>"Match the speed of" itself, see MassFix.ThrustPrefix.</summary>
-    public RelativeDampeningData Self;
+    /// <summary>The ship this grid is a part of.</summary>
+    public Unit Unit = null!;
+    /// <summary>Its gyros don't work against the pilot: on a ship docked to the flown one, and on the flown
+    /// ship's other grids (the pilot's grid uses their torque instead).</summary>
+    public bool QuietGyros;
+    /// <summary>Someone is flying from a seat on this grid.</summary>
+    public bool Flown;
+    /// <summary>On a flown grid: gyro torque and mass of the other grids it controls (the main grid too, if
+    /// the seat is on a subgrid).</summary>
+    public float SubgridTorque, SubgridMass;
 
-    /// <summary>World-space force spent on lifting carried grids, and the tick it was computed.</summary>
-    public Vector3 LiftWorld;
-    public long LiftTick = -100;
+    /// <summary>From ThrustPlan, new every tick. Planned: the game's own thrust calculation is replaced.
+    /// PlanForce: push besides holding the ship up (N); PlanFlames: all thrust as a fraction of the grid's most;
+    /// both along its own axes. Relief: the part of gravity the thrusters cancel for this grid (m/s2, world).</summary>
+    public bool Planned;
+    public Vector3 PlanForce, PlanFlames, Relief;
+    /// <summary>Handed to the thrust job: a real thruster override plus PlanForce.</summary>
+    public OverriddenThrustData Forced;
+    /// <summary>What the pilot can turn the ship with.</summary>
+    public float AllTorque => Torque + SubgridTorque;
+}
+
+/// <summary>
+/// One ship: grids joined by pistons, rotors and hinges. They hover and brake as one, whoever has the
+/// thrusters. Ships docked with connectors or magnets are separate units.
+/// </summary>
+internal sealed class Unit
+{
+    public required List<Member> Members;
+    public float Mass, LiftCapacity;
+    /// <summary>The grid not mounted on another. Its dampener setting counts for the ship while nobody flies.</summary>
+    public Member Main = null!;
+    public Member? Pilot;
+    /// <summary>Docked to a ship someone is flying: holds itself up, but doesn't brake against the pilot.</summary>
+    public bool Quiet;
+    /// <summary>Mass its dampeners brake (kg): itself, and docked ships that can't or shouldn't.</summary>
+    public float BrakedMass;
+    /// <summary>Docked ships that can't or don't hold themselves up, and which part of their weight this ship holds.</summary>
+    public readonly List<(Unit Ship, float Share)> Carries = new();
 }
 
 internal sealed class Assembly
 {
     public required Member[] Members;
+    public List<Unit> Units = new();
     public float TotalMass;
-    public float CarriedMass;
     /// <summary>Someone is flying one of the grids, and has dampeners on there.</summary>
     public bool PilotDampens;
-
-    /// <summary>Upward acceleration the thrusters currently provide for the carried grids. Read in the
-    /// gravity job, which runs before this tick's thrust job, so it uses the previous tick's lift.</summary>
-    public Vector3 CarriedLift(long tick)
-    {
-        if (CarriedMass <= 0f)
-            return Vector3.Zero;
-        Vector3 sum = Vector3.Zero;
-        foreach (var m in Members)
-            if (m.ExtraMass > 0f && tick - m.LiftTick <= 1)
-                sum += m.LiftWorld;
-        return sum / CarriedMass;
-    }
 }
 
 /// <summary>
 /// Finds ships made of several grids joined by physics joints. Rebuilt on the server tick, between job
-/// runs, and published as a snapshot that the physics jobs only read (each job writes just its own
-/// grid's Lift fields).
+/// runs, and published as a snapshot that the physics jobs only read (ThrustPlan fills in the
+/// Plan fields before the jobs start).
 /// </summary>
 internal static class Assemblies
 {
@@ -105,6 +112,7 @@ internal static class Assemblies
             physics.Constraints.TopologyChanged += OnTopologyChanged;
         _members = new();
         _ships = new();
+        FlownShips.Reset();
         _dirty = 1;
     }
 
@@ -129,7 +137,8 @@ internal static class Assemblies
         var visited = new HashSet<DEntity>();
         var found = new List<DEntity>();
         var joints = new List<(DEntity, DEntity)>();
-        var flown = DockedShips.FindFlown(server);
+        var flown = FlownShips.FindFlown(server);
+        var links = FlownShips.FindLinks(server);
         Scene scene = server.Scene;
 
         foreach (var grid in server.GetEntitiesOfType<CubeGridComponent>())
@@ -140,11 +149,10 @@ internal static class Assemblies
             found.Clear();
             joints.Clear();
             bool free = Collect(scene, root, visited, found, joints);
-            if (free && found.Count > 1 && Build(scene, found, old) is { } ship)
+            if (free && found.Count > 1 && Build(scene, found, flown) is { } ship)
             {
                 ships.Add(ship);
-                if (flown.Count > 0)
-                    DockedShips.Quiet(server, ship, joints, flown);
+                FlownShips.Assign(ship, joints, links, flown, old);
                 foreach (var m in ship.Members)
                     members[m.Entity] = m;
             }
@@ -152,10 +160,11 @@ internal static class Assemblies
 
         _ships = ships;
         _members = members;
+        FlownShips.OtherGyrosInUse = ships.Any(s => s.Members.Any(m => m.SubgridTorque > 0f));
 
-        // A grid that is no longer carried must get its full gravity back right away.
+        // A grid that is no longer held up as part of a ship must get its full gravity back right away.
         foreach (var (entity, m) in old)
-            if (m.Carried && (!members.TryGetValue(entity, out var now) || !now.Carried))
+            if (m.Relief != Vector3.Zero && !members.ContainsKey(entity))
                 RefreshGravity(scene, entity);
     }
 
@@ -197,12 +206,11 @@ internal static class Assemblies
         return free;
     }
 
-    private static Assembly? Build(Scene scene, List<DEntity> grids, Dictionary<DEntity, Member> old)
+    private static Assembly? Build(Scene scene, List<DEntity> grids, HashSet<DEntity> flown)
     {
         var parts = new (RigidBodyMassProperties Mass, WorldTransform Transform)[grids.Count];
         var members = new Member[grids.Count];
-        var weights = new float[grids.Count];
-        float total = 0f, carried = 0f, weightSum = 0f;
+        float total = 0f;
 
         for (int i = 0; i < grids.Count; i++)
         {
@@ -219,33 +227,21 @@ internal static class Assemblies
             var m = members[i] = new Member
             {
                 Entity = grids[i],
-                Self = new RelativeDampeningData { Target = grids[i] },
                 Mass = mass.Mass,
-                Carried = push <= 0f,
-                Pusher = push > 0f || torque.MaxTorque > 0f,
+                LiftCapacity = push > 0f ? LiftCapacity(data, thrust, transform, push) : 0f,
+                // A flown grid may turn the ship with only its subgrids' gyros.
+                Pusher = push > 0f || torque.MaxTorque > 0f || flown.Contains(grids[i]),
                 Torque = torque.MaxTorque,
             };
-            if (old.TryGetValue(grids[i], out var before))
-            {
-                m.LiftWorld = before.LiftWorld;
-                m.LiftTick = before.LiftTick;
-            }
             total += m.Mass;
-            if (m.Carried)
-                carried += m.Mass;
-            else
-                weightSum += weights[i] = LiftCapacity(data, thrust, transform);
         }
 
-        var ship = new Assembly { Members = members, TotalMass = total, CarriedMass = carried };
+        var ship = new Assembly { Members = members, TotalMass = total };
         Span<(RigidBodyMassProperties, RelativeTransform)> elements = new (RigidBodyMassProperties, RelativeTransform)[grids.Count];
         for (int i = 0; i < members.Length; i++)
         {
             var m = members[i];
             m.Ship = ship;
-            if (weightSum > 0f)
-                m.DampMass = m.ExtraMass = carried * weights[i] / weightSum;
-            m.LiftCapacity = weights[i];
             if (!m.Pusher)
                 continue;
             for (int k = 0; k < members.Length; k++)
@@ -258,10 +254,9 @@ internal static class Assemblies
         return ship;
     }
 
-    /// <summary>Thrust a grid has against gravity (any direction in zero g): its share of the carried mass.</summary>
-    private static float LiftCapacity(DEntityContext data, in MaxThrustData thrust, in WorldTransform transform)
+    /// <summary>Thrust a grid has against gravity (any direction in zero g). <paramref name="all"/>: in all directions together.</summary>
+    private static float LiftCapacity(DEntityContext data, in MaxThrustData thrust, in WorldTransform transform, float all)
     {
-        float all = Sum(thrust.Regular.Positive) + Sum(thrust.Regular.Negative);
         if (data.TryGet<GravityEffectData>(out var gravity) && gravity.GravitySum.LengthSquared() > 0.01f)
         {
             Vector3 up = WorldTransform.TransformDirectionInv(-gravity.GravitySum.GetNormalized(), transform);
@@ -277,7 +272,7 @@ internal static class Assemblies
         Vector3 a = new(Response(own, Vector3.UnitX).X, Response(own, Vector3.UnitY).Y, Response(own, Vector3.UnitZ).Z);
         Vector3 b = new(Response(combined, Vector3.UnitX).X, Response(combined, Vector3.UnitY).Y, Response(combined, Vector3.UnitZ).Z);
         Vector3 r = b / a;
-        return r.IsValid() ? Vector3.Clamp(r, new Vector3(0.001f), Vector3.One) : Vector3.One;
+        return r.IsValid() ? Vector3.Clamp(r, new Vector3(1e-7f), Vector3.One) : Vector3.One;
 
         static Vector3 Response(in RigidBodyMassProperties m, Vector3 torque)
             => Vector3.Transform((m.InvInertiaMajorAxisRotation * torque) * m.InvInertiaTensor, m.InertiaMajorAxisRotation);
@@ -298,18 +293,18 @@ internal static class Assemblies
             {
                 if (m.QuietGyros)
                     m.GyroShare = 0f;
-                if (m.Torque <= 0f || m.QuietGyros)
+                if (m.AllTorque <= 0f || m.QuietGyros)
                     continue;
                 count++;
-                all += m.Torque;
+                all += m.AllTorque;
                 if (IsSteered(scene, m.Entity))
-                    steered += m.Torque;
+                    steered += m.AllTorque;
             }
             if (count < 2)
                 continue;
             foreach (var m in ship.Members)
-                if (m.Torque > 0f && !m.QuietGyros)
-                    m.GyroShare = steered <= 0f ? m.Torque / all : IsSteered(scene, m.Entity) ? m.Torque / steered : 0f;
+                if (m.AllTorque > 0f && !m.QuietGyros)
+                    m.GyroShare = steered <= 0f ? m.AllTorque / all : IsSteered(scene, m.Entity) ? m.AllTorque / steered : 0f;
         }
     }
 
@@ -323,6 +318,14 @@ internal static class Assemblies
     }
 
     private static float Sum(Vector3 v) => v.X + v.Y + v.Z;
+
+    /// <summary>For every grid of every ship.</summary>
+    public static void RefreshGravity(Scene scene)
+    {
+        foreach (var ship in _ships)
+            foreach (var m in ship.Members)
+                RefreshGravity(scene, m.Entity);
+    }
 
     /// <summary>Makes the game recompute this grid's gravity on the coming tick.</summary>
     public static void RefreshGravity(Scene scene, DEntity entity)

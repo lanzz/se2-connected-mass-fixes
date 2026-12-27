@@ -14,7 +14,6 @@ using Keen.VRage.Core;
 using Keen.VRage.Core.Game.Components;
 using Keen.VRage.Core.Game.Data;
 using Keen.VRage.Core.Game.Systems;
-using Keen.VRage.DCS.Accessors;
 using Keen.VRage.DCS.Components;
 using Keen.VRage.DCS.ObjectBuilders;
 using Keen.VRage.DCS.Scenes;

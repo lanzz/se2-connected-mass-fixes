@@ -1,11 +1,12 @@
 using System.Collections.Concurrent;
+using System.Reflection;
 using Keen.Game2.Simulation;
 using Keen.Game2.Simulation.WorldObjects.CubeBlocks;
 using Keen.Game2.Simulation.WorldObjects.CubeBlocks.MechanicalBlocks;
+using Keen.Game2.Simulation.WorldObjects.Movement;
 using Keen.VRage.Core;
 using Keen.VRage.Core.Game.Data;
 using Keen.VRage.Core.Game.Systems;
-using Keen.VRage.DCS.Components;
 using Keen.VRage.DCS.Scenes;
 using Keen.VRage.Library.Mathematics;
 using Keen.VRage.Physics.Constraints;
@@ -20,6 +21,7 @@ namespace SE2ConnectedMassFix.Game;
 /// when the base is drifting, and an unfinished piston has no motor force, so the base slides away from
 /// its top and the piston opens. Here the top starts with the base's motion, and the motor of an unfinished
 /// piston holds its position. Rotors and hinges get the same, so they don't swing before they're built.
+/// The top also starts with the base's dampener setting, and a projected rotor or hinge at its projected angle.
 /// </summary>
 internal static class NewTops
 {
@@ -27,6 +29,7 @@ internal static class NewTops
 
     private static readonly List<(ToppedMechanicalBlockComponent Base, int Ticks)> Waiting = new();
     private static Session? _session;
+    private static FieldInfo _constraint = null!, _hingeMotor = null!;
 
     public static void Declare(Feature f)
     {
@@ -39,8 +42,6 @@ internal static class NewTops
         _hingeMotor = f.NeedField(typeof(HingeComponent), "_motor")!;
         _constraint = f.NeedField(typeof(MechanicalBlockComponent), "_constraint")!;
     }
-
-    private static System.Reflection.FieldInfo _constraint = null!, _hingeMotor = null!;
 
     /// <summary>Single player only, and only the server's world.</summary>
     private static bool Applies(MechanicalBlockComponent block) =>
@@ -107,6 +108,9 @@ internal static class NewTops
             top.LinearVelocity = linear;
             top.AngularVelocity = motion.AngularVelocity;
         }
+        // A new grid always starts with dampeners on; give it the setting of the grid it's mounted on.
+        if (topGrid.Data.Has<DampeningData>() != grid.Data.Has<DampeningData>())
+            topGrid.Data.ToggleDampeners();
         return true;
     }
 

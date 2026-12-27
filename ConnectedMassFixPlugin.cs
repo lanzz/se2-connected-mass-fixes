@@ -11,6 +11,9 @@ namespace SE2ConnectedMassFix;
 /// Ships made of several joined grids hover, brake and turn as one ship: no sinking in gravity from the
 /// weight of subgrids, no pistons stretching and springing back. See Game\MassFix.cs for how.
 /// Also keeps subgrids in survival projections and blueprints: see Game\SubgridHolograms.cs.
+/// And lists subgrids under their main grid in the Control Panel: see Game\SubgridList.cs.
+/// And lets a toolbar slot control a single rotor, hinge or piston: see Game\SingleBlockControl.cs.
+/// And keeps hinges and rotors at their angle when a world loads: see Game\HingeTargets.cs.
 ///
 /// Layout (keeps game updates cheap - see the skill's "Surviving game updates"):
 ///   Game\      the ONLY code that touches the game: feature declarations + hooks (Game\Hooks.cs)
