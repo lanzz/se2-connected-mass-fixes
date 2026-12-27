@@ -31,7 +31,8 @@ namespace SE2ConnectedMassFix.Game;
 /// the ship sags (nobody cancels the subgrids' weight) and pistons stretch and rebound (the joint
 /// alone has to accelerate what's on the end). This makes the calculation use the whole ship:
 ///
-///  1. Thrust: spare thrust also brakes and holds up the grids without thrusters.
+///  1. Thrust: spare thrust also brakes and holds up the grids without thrusters. Dampeners brake the motion
+///     of everything together, not the swing of the thrusting grid while the whole turns.
 ///  2. Gravity: that lift is taken off the carried grids' gravity, like the game does for the main grid.
 ///  3. Gyros: torque is planned for the whole ship's inertia.
 ///  4. Every push from thrusters or gyros moves all grids together instead of only the pushing one.
@@ -146,6 +147,7 @@ internal static class MassFix
         Assemblies.Update(server);
         _scene = __instance;
         Assemblies.ShareGyros(__instance);
+        Assemblies.FindSwing(__instance);
 
         // The game only recomputes a grid's gravity when the planet's pull changes. Ask for it every
         // tick on carried grids, so the lift follows the thrusters (and is gone when they stop).
@@ -211,7 +213,13 @@ internal static class MassFix
         Writable<VoluntaryThrustData> voluntaryThrustData, EntityData<RigidBodyData> targetBodies,
         Optional<CustomGravity> gravityData, in MovementData movementData, Vector3 __state)
     {
-        if (!Applies(activeThrustData, entity, out var member) || (member.ExtraMass <= 0f && member.DampMass <= 0f))
+        if (!Applies(activeThrustData, entity, out var member))
+            return;
+        // Not for a quiet docked ship: it doesn't brake at all. Nor when matching the speed of a grid that's joined
+        // to this one: they swing together.
+        bool rebrake = dampeningData.HasValue && !member.QuietThrust && member.Swing != Vector3.Zero
+            && !(relativeData.HasValue && Assemblies.TryGet(relativeData.Value.Target, out var matched) && ReferenceEquals(matched.Ship, member.Ship));
+        if (member.ExtraMass <= 0f && member.DampMass <= 0f && !rebrake)
             return;
 
         MovementDefinition movement = movementData.Definition.Value;
@@ -227,18 +235,37 @@ internal static class MassFix
         Vector3 ownLift = WorldTransform.TransformDirectionInv(liftAcceleration, worldTransform) * massData.Mass;
         Vector3 ownForce = activeThrustData.TryReadFrom(entity, out var applied) ? applied.ComputedThrustPerFrame / Dt : Vector3.Zero;
 
-        // Braking wanted for the carried mass; like the game, not on axes the pilot or an override pushes.
+        // Braking, for this grid and the carried mass; like the game, not on axes the pilot or an override pushes.
         float ratio = member.ExtraMass / massData.Mass;
-        Vector3 damp = Vector3.Zero;
+        Vector3 damp = Vector3.Zero, keptForce = ownForce;
+        Vector3 forced = overrideThrustData.HasValue ? overrideThrustData.Value.DirectionalThrust : Vector3.Zero;
         if (dampeningData.HasValue)
         {
-            damp = _inertiaDampening(in massData, velocity, movement.ThrusterDampenerMinSpeedFactor,
-                movement.ThrusterDampenerMaxSpeedFactor, movement.ThrusterDampenerCurveMinSpeed) * (member.DampMass / massData.Mass);
             Vector3 input = controlData.Movement;
-            Vector3 forced = overrideThrustData.HasValue ? overrideThrustData.Value.DirectionalThrust : Vector3.Zero;
-            if (Busy(input.X, forced.X)) damp.X = 0f;
-            if (Busy(input.Y, forced.Y)) damp.Y = 0f;
-            if (Busy(input.Z, forced.Z)) damp.Z = 0f;
+            bool busyX = Busy(input.X, forced.X), busyY = Busy(input.Y, forced.Y), busyZ = Busy(input.Z, forced.Z);
+            Vector3 brake = Braking(in massData, velocity, movement);
+            if (rebrake)
+            {
+                // The game has just braked this grid's own motion. Brake what all of it does together instead.
+                var before = available;
+                Vector3 gamesBrake = brake;
+                velocity -= WorldTransform.TransformDirectionInv(member.Swing, worldTransform);
+                available = _maxThrusts(in thrustData, velocity, in gravity, movement, movementData.SuperDampeners, _limits);
+                brake = Braking(in massData, velocity, movement);
+                if (!busyX)
+                    ownForce.X = ShareMath.Rebrake(ownForce.X, ownLift.X, gamesBrake.X, brake.X,
+                        before.Positive.X, before.Negative.X, available.Positive.X, available.Negative.X);
+                if (!busyY)
+                    ownForce.Y = ShareMath.Rebrake(ownForce.Y, ownLift.Y, gamesBrake.Y, brake.Y,
+                        before.Positive.Y, before.Negative.Y, available.Positive.Y, available.Negative.Y);
+                if (!busyZ)
+                    ownForce.Z = ShareMath.Rebrake(ownForce.Z, ownLift.Z, gamesBrake.Z, brake.Z,
+                        before.Positive.Z, before.Negative.Z, available.Positive.Z, available.Negative.Z);
+            }
+            damp = brake * (member.DampMass / massData.Mass);
+            if (busyX) damp.X = 0f;
+            if (busyY) damp.Y = 0f;
+            if (busyZ) damp.Z = 0f;
         }
 
         var share = ShareMath.Share(ownLift, ownForce, damp, available.Positive, available.Negative, ratio);
@@ -246,18 +273,28 @@ internal static class MassFix
         if (!force.IsValid() || !share.Lift.IsValid())
             return;
 
-        if (force != ownForce)
+        if (force != keptForce)
             activeThrustData[entity].ComputedThrustPerFrame = force * Dt;
         member.LiftWorld = WorldTransform.TransformDirection(share.Lift, worldTransform);
         member.LiftTick = _tick;
 
         // Flames and fuel follow this value (a fraction of max thrust), so carrying is not free.
+        if (rebrake)
+        {
+            // Without thruster override, which the game shows separately.
+            Vector3 all = ownLift + force + share.Lift - forced, most = thrustData.Regular.SignSelectAbs(in all);
+            voluntaryThrustData.WritableValue.VoluntaryThrust = new(Fraction(all.X, most.X), Fraction(all.Y, most.Y), Fraction(all.Z, most.Z));
+            return;
+        }
         Vector3 added = force - ownForce + share.Lift;
         Vector3 max = thrustData.Regular.SignSelectAbs(in added);
         Vector3 fraction = new(Fraction(added.X, max.X), Fraction(added.Y, max.Y), Fraction(added.Z, max.Z));
         if (fraction != Vector3.Zero)
             voluntaryThrustData.WritableValue.VoluntaryThrust += fraction;
 
+        static Vector3 Braking(in RigidBodyMassProperties mass, Vector3 velocity, MovementDefinition movement) =>
+            _inertiaDampening(in mass, velocity, movement.ThrusterDampenerMinSpeedFactor,
+                movement.ThrusterDampenerMaxSpeedFactor, movement.ThrusterDampenerCurveMinSpeed);
         static bool Busy(float input, float forced) => MathF.Abs(input) > 0.001f || MathF.Abs(forced) > 0.001f;
         static float Fraction(float value, float max) => max > 0f ? value / max : 0f;
     }

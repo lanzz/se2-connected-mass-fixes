@@ -28,7 +28,10 @@ The game works out hovering, dampeners and gyro torque from the mass of the grid
 thrusters, and pushes only that grid. Everything attached to it hangs off the joints. With the plugin:
 
 - **Hover:** spare thrust also holds up the attached grids.
-- **Dampeners:** braking accounts for the whole ship's mass.
+- **Dampeners:** braking accounts for the whole ship's mass. While you turn, the ship and anything docked to it
+  swing around their common centre. Dampeners leave that swing alone, so the ship doesn't drift when the turn ends.
+- **Speedometer:** with something joined to the ship, it shows the speed of that common centre. The game shows the swing
+  of the ship's origin instead, so it reads several m/s while a docked ship turns on the spot.
 - **Gyros:** turning is planned for the whole ship, so it doesn't overshoot and swing back.
 - **Docked ships:** while you fly one ship, the ships docked to it stop braking and stop resisting your turns,
   and your dampeners brake the whole group. Their own dampener setting doesn't change, and they use it again

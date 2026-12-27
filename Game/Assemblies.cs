@@ -13,6 +13,7 @@ using Keen.VRage.DCS.Scenes;
 using Keen.VRage.Library.Mathematics;
 using Keen.VRage.Physics;
 using Keen.VRage.Physics.Components;
+using Keen.VRage.Physics.Constraints.Data;
 using Keen.VRage.Physics.Data;
 using SE2Core;
 
@@ -47,6 +48,13 @@ internal sealed class Member
     public bool QuietThrust, QuietGyros;
     /// <summary>"Match the speed of" itself, see MassFix.ThrustPrefix.</summary>
     public RelativeDampeningData Self;
+
+    /// <summary>The speed the game reports for this grid minus the speed of the common centre of everything joined
+    /// (world space). While the whole turns, that's the grid swinging around, not drift the dampeners should stop.</summary>
+    public Vector3 Swing;
+    /// <summary>Locked to another grid (a connector, or a locked piston or rotor): the game merges them into one
+    /// physics body, and then reports this grid's speed at its origin instead of its centre of mass.</summary>
+    public bool Merged;
 
     /// <summary>World-space force spent on lifting carried grids, and the tick it was computed.</summary>
     public Vector3 LiftWorld;
@@ -237,6 +245,9 @@ internal static class Assemblies
                 weightSum += weights[i] = LiftCapacity(data, thrust, transform);
         }
 
+        foreach (var m in members)
+            m.Merged = IsMerged(_physics!, m.Entity);
+
         var ship = new Assembly { Members = members, TotalMass = total, CarriedMass = carried };
         Span<(RigidBodyMassProperties, RelativeTransform)> elements = new (RigidBodyMassProperties, RelativeTransform)[grids.Count];
         for (int i = 0; i < members.Length; i++)
@@ -310,6 +321,42 @@ internal static class Assemblies
             foreach (var m in ship.Members)
                 if (m.Torque > 0f && !m.QuietGyros)
                     m.GyroShare = steered <= 0f ? m.Torque / all : IsSteered(scene, m.Entity) ? m.Torque / steered : 0f;
+        }
+    }
+
+    public static bool IsMerged(IPhysics physics, DEntity grid)
+    {
+        using var locked = Keen.VRage.Library.Memory.Buffer.Inline8<DEntity>("ConnectedMassFix");
+        return physics.GetDirectlyConnectedBodies<ISharedMotionConstraint>(grid, locked) && locked.Count > 0;
+    }
+
+    /// <summary>The real speed of a grid's centre of mass (see <see cref="Member.Merged"/>).</summary>
+    public static Vector3 CentreSpeed(DEntityContext data, in RigidBodyData body, in RigidBodyMassProperties own, bool merged)
+        => merged && data.TryGet<WorldTransform>(out var at)
+            ? body.LinearVelocity + body.AngularVelocity.Cross(WorldTransform.TransformDirection(own.CenterOfMass, at))
+            : body.LinearVelocity;
+
+    /// <summary>Every tick, before the thrust jobs.</summary>
+    public static void FindSwing(Scene scene)
+    {
+        foreach (var ship in _ships)
+        {
+            Vector3 momentum = Vector3.Zero;
+            float mass = 0f;
+            foreach (var m in ship.Members)
+                if (scene.IsEntityAlive(m.Entity) && new DEntityContext(scene, m.Entity) is var data && data.TryGet<RigidBodyData>(out var body))
+                {
+                    data.TryGet<RigidBodyMassProperties>(out var own);
+                    momentum += CentreSpeed(data, body, own, m.Merged) * m.Mass;
+                    mass += m.Mass;
+                }
+            foreach (var m in ship.Members)
+            {
+                m.Swing = Vector3.Zero;
+                if (mass > 0f && scene.IsEntityAlive(m.Entity) && new DEntityContext(scene, m.Entity).TryGet<RigidBodyData>(out var body)
+                    && body.LinearVelocity - momentum / mass is var swing && swing.IsValid())
+                    m.Swing = swing;
+            }
         }
     }
 

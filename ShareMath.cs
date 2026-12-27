@@ -54,6 +54,13 @@ internal static class ShareMath
         damp = Fit(wantDamp, ownLift + force + lift, capPos, capNeg);
     }
 
+    /// <summary>One axis: the game's force with its braking replaced. Each braking force counts only as far as
+    /// the thrust left after holding the grid up allows, like in the game's own calculation.</summary>
+    public static float Rebrake(float force, float ownLift, float oldBrake, float newBrake,
+        float oldPositive, float oldNegative, float newPositive, float newNegative)
+        => Fit(force - Fit(oldBrake, ownLift, oldPositive, oldNegative) + Fit(newBrake, ownLift, newPositive, newNegative),
+            ownLift, newPositive, newNegative);
+
     /// <summary>The part of <paramref name="want"/> that still fits once <paramref name="used"/> is spent.</summary>
     private static float Fit(float want, float used, float capPos, float capNeg)
         => want >= 0f

@@ -22,6 +22,7 @@ internal static class Hooks
         Restore = Feature.Define("Restore gravity after an error", MassFix.DeclareRestore);
         Subgrids = Feature.Define("Subgrid projections", SubgridHolograms.Declare);
         NewTop = Feature.Define("Keep new pistons closed", NewTops.Declare);
+        Feature.Define("Speedometer of joined ships", Speedometer.Declare);
     }
 
     /// <summary>Engine thread, 1 Hz (called by the plugin's pump).</summary>
