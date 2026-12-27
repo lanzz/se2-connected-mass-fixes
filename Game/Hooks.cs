@@ -30,6 +30,7 @@ internal static class Hooks
         List = Feature.Define("Subgrids under their main grid in the Control Panel", SubgridList.Declare);
         Control = Feature.Define("Toolbar control of a single rotor, hinge or piston", SingleBlockControl.Declare);
         HingeTarget = Feature.Define("Hinges and rotors keep their angle on loading", HingeTargets.Declare);
+        Feature.Define("Speedometer of joined ships", Speedometer.Declare);
     }
 
     /// <summary>Engine thread, 1 Hz (called by the plugin's pump).</summary>

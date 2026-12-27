@@ -53,6 +53,7 @@ internal static class ThrustPlan
                 m.Planned = false;
                 m.Relief = m.PlanForce = m.PlanFlames = Vector3.Zero;
             }
+        Assemblies.FindSpeeds(scene);
         foreach (var ship in Assemblies.Ships)
         {
             FlownShips.ShareWeight(scene, ship);
@@ -77,24 +78,16 @@ internal static class ThrustPlan
         Vector3 reference = Vector3.Zero;
         if (brakes && seat.TryGet<RelativeDampeningData>(out var relative) && scene.IsEntityAlive(relative.Target)
             && new DEntityContext(scene, relative.Target).TryGet<RigidBodyData>(out var target))
-            reference = target.LinearVelocity;
+            reference = Assemblies.TryGet(relative.Target, out var other) ? other.Ship.Speed : target.LinearVelocity;
 
-        float mass = 0f;
-        Vector3 momentum = Vector3.Zero, forced = Vector3.Zero;
+        Vector3 forced = Vector3.Zero;
         Member? strongest = null;
         Thrusting.Clear();
         Balance.Clear();
-        foreach (var m in unit.Members)
-            if (scene.IsEntityAlive(m.Entity) && new DEntityContext(scene, m.Entity).TryGet<RigidBodyData>(out var body))
-            {
-                momentum += body.LinearVelocity * m.Mass;
-                mass += m.Mass;
-            }
-        if (!(mass > 0f))
-            return;
-        // Every grid gets the ship's speed, not its own. It decides which thrusters may brake at several times normal
+        // Every grid gets the speed of the common centre, docked ships included, not its own: that would also have the
+        // swing around it in while the ship turns. Speed also decides which thrusters may brake at several times normal
         // thrust, and on a ship that's almost still, jitter would give that to one side and not the other.
-        Vector3 speedOfShip = momentum / mass - reference;
+        Vector3 speedOfShip = ship.Speed - reference;
         foreach (var m in unit.Members)
         {
             if (!scene.IsEntityAlive(m.Entity))

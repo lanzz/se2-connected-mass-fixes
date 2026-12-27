@@ -49,6 +49,10 @@ thrusters, and pushes only that grid. Everything attached to it hangs off the jo
 - **Docked ships:** while you fly one ship, the ships docked to it stop braking and stop resisting your turns,
   and your dampeners brake the whole group. Their own dampener setting doesn't change, and they use it again
   when you leave the cockpit. In gravity they still hold up their own weight while your dampeners are on.
+- **Turning while docked:** docked ships turn around their common centre. The normal game mistakes that swing for
+  movement and brakes it, so the ships drift. Here dampeners brake only the movement of the common centre.
+- **Speedometer:** with something joined to the ship, it shows the speed of that common centre. The game shows the swing
+  of the ship's origin instead, so it reads several m/s while a docked ship turns on the spot.
 - **Pistons and rotors:** each push moves all grids together, so the joints don't have to drag them.
 - **Loading a world:** hinges, and rotors with limits, stay at their angle. In the normal game their motor can start
   out aiming for 0 degrees, and swing them there at full force.
